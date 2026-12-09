@@ -1,5 +1,7 @@
 # Estus Express
 
+![Estus Express: hold D-pad down to snap to your first quick item](docs/thumbnail.png)
+
 Hold **D-pad down** in Dark Souls II: Scholar of the First Sin and your selection jumps
 straight to your **first equipped quick item** (your Estus), like Elden Ring. A normal tap
 still cycles items exactly as the stock game does. Nothing is used automatically.
