@@ -31,7 +31,7 @@ still cycles items exactly as the stock game does. Nothing is used automatically
 
 ## Install
 
-1. Download `EstusExpress.zip` from the [latest release](../../releases/latest) or from [Nexus Mods](https://www.nexusmods.com/darksouls2/mods/1859).
+1. Download `EstusExpress-vX.Y.Z.zip` from the [latest release](../../releases/latest) or from [Nexus Mods](https://www.nexusmods.com/darksouls2/mods/1859).
 2. Copy `EstusExpress.dll` and `EstusExpress.ini` into the game's `Game\dllMods` folder
    (next to `DarkSoulsII.exe`, inside `Game`).
 3. Start the game (offline) and load your character.
