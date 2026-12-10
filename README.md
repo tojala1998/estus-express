@@ -18,9 +18,14 @@ still cycles items exactly as the stock game does. Nothing is used automatically
 
 ## Compatibility
 
-- **Steam** version of *Dark Souls II: Scholar of the First Sin*, **1.03**, 64-bit.
-  The DLL checks the SHA-256 of `DarkSoulsII.exe` at startup and does nothing on any other
-  build (it writes a note to `EstusExpress.log`).
+- *Dark Souls II: Scholar of the First Sin*, 64-bit (`DarkSoulsII.exe`). **Tested on the
+  Steam 1.03 build only.**
+- It does not depend on a version number or file hash. At startup it reads the game's own
+  code to find the quick-item layout, and it only acts once every check passes. If the game
+  doesn't match what it expects (another build, a big patch), it does nothing and writes a
+  note to `EstusExpress.log`. It cannot damage anything that way, but it also won't work, so
+  please report builds where the log says it couldn't find the layout.
+- The original 32-bit Dark Souls II is not supported.
 - Needs a DLL loader that loads files from `Game\dllMods` (the **LazyLoader** that
   ships with common SotFS mod setups).
 
@@ -50,10 +55,12 @@ are saved to `EstusExpress.ini`. Esc or F9 closes the window.
 
 ## How it works
 
-The game keeps the equipped quick-item ids in a 10-entry list and the selected index in one
-byte. After the stock D-pad cycle has been confirmed during your hold, the DLL writes that one
+The game keeps the equipped quick items in a 10-slot table and the selected slot in one byte.
+The DLL finds both by scanning the game's own code for the methods that cycle and read them
+(no hashes, no fixed addresses), cross-checks the result, then waits until you are in the
+world. After the stock D-pad cycle has been confirmed during your hold, it writes that one
 byte to point at the first equipped item and verifies the game kept it. See
-`tools/estus_express.cpp` for the memory layout (offsets are for the verified 1.03 build only).
+`tools/estus_express.cpp` for the details.
 
 ## Build
 

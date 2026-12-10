@@ -15,7 +15,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <bcrypt.h>
 #include <Xinput.h>
 #include <algorithm>
 #include <array>
@@ -25,7 +24,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
+#include <functional>
+#include <unordered_map>
+#include <vector>
 #include <string>
 #include "confirmed_hold.h"
 #include "selection.h"
@@ -42,8 +45,6 @@ ULONGLONG g_start = 0;
 constexpr int kMinMs = 150;
 constexpr int kMaxMs = 2000;
 constexpr int kSlots = 10;
-constexpr size_t kItemListOffset = 0x724;        // from the object at manager+0xa8
-constexpr size_t kSelectedItemOffset = 0x259ee;  // from the object reached via a->+0x10 x3
 
 std::atomic<bool> g_enabled{true};
 std::atomic<int> g_hold_ms{500};
@@ -64,49 +65,174 @@ void logf(const char* fmt, ...) {
 
 // ------------------------------------------------------------ game access ---
 
-bool approved_build() {
-    // SHA-256 of the verified Steam Scholar of the First Sin 1.03 executable.
-    constexpr std::array<unsigned char, 32> expected{
-        0x00,0x45,0x93,0x1b,0x89,0x14,0x50,0x45,0x31,0xb7,0x86,0x4a,0x94,0x88,0xd3,0x96,
-        0xdc,0x50,0xcb,0xaf,0x52,0x49,0x64,0x01,0x6e,0x1d,0x69,0xc3,0xd1,0x17,0x31,0x31};
+bool is_game_exe() {
     wchar_t path[MAX_PATH]{};
     if (!GetModuleFileNameW(nullptr, path, MAX_PATH)) return false;
     auto name = std::wcsrchr(path, L'\\');
-    if (!name || _wcsicmp(name + 1, L"DarkSoulsII.exe")) return false;
-    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    std::array<unsigned char, 32> actual{};
-    bool valid = false;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0 &&
-        BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) >= 0) {
-        std::array<unsigned char, 64 * 1024> buffer{};
-        DWORD n = 0;
-        bool read_ok = true;
-        while (true) {
-            if (!ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &n, nullptr)) { read_ok = false; break; }
-            if (!n) break;
-            if (BCryptHashData(hash, buffer.data(), n, 0) < 0) { read_ok = false; break; }
-        }
-        if (read_ok && BCryptFinishHash(hash, actual.data(), static_cast<ULONG>(actual.size()), 0) >= 0)
-            valid = actual == expected;
-    }
-    if (hash) BCryptDestroyHash(hash);
-    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
-    CloseHandle(file);
-    return valid;
+    return name && !_wcsicmp(name + 1, L"DarkSoulsII.exe");
 }
 
-template <class T> bool read_local(uintptr_t address, T& value) {
+bool read_bytes(uintptr_t address, void* out, size_t size) {
     SIZE_T bytes = 0;
-    return address && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
-                                        &value, sizeof(value), &bytes) && bytes == sizeof(value);
+    return address && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), out, size, &bytes) &&
+           bytes == size;
 }
+
+template <class T> bool read_local(uintptr_t address, T& value) { return read_bytes(address, &value, sizeof(value)); }
 
 bool ptr(uintptr_t owner, size_t offset, uintptr_t& result) {
     return owner && read_local(owner + offset, result) && result >= 0x10000 && !(result & 7);
+}
+
+// Nothing here depends on a file hash or a fixed address. At run time the DLL reads
+// the game's own code to learn the layout it needs, cross-checks the findings, and
+// only then touches anything. If a check fails it does nothing.
+struct Layout {
+    bool code_ready = false;           // patterns found in the game's code
+    bool locked = false;               // manager chain and object identity verified
+    size_t selected_off = 0;           // byte: selected quick-item slot
+    size_t slot_count = 0;             // slots the game cycles through (10)
+    uint32_t quick_type = 0;           // argument that asks the slot getter for the quick-item table
+    size_t getter_slot_off = 0;        // vtable offset of that getter
+    uintptr_t usable_fn = 0;           // absolute address of the "is the selected slot usable" method
+    std::vector<uint32_t> candidates;  // RVAs of heavily used global pointers (one is the manager)
+    uint32_t manager_rva = 0;
+    size_t quick_off = 0;              // table of 10 slot pointers (null = empty slot)
+};
+Layout g_layout;
+
+uint32_t u32_at(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+// Step 1: scan the game's code for the patterns that reveal the layout.
+bool discover_code(uintptr_t image, Layout& out) {
+    IMAGE_DOS_HEADER dos{};
+    IMAGE_NT_HEADERS64 nt{};
+    if (!read_local(image, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        !read_local(image + dos.e_lfanew, nt) || nt.Signature != IMAGE_NT_SIGNATURE) return false;
+    const uintptr_t sections = image + dos.e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                               nt.FileHeader.SizeOfOptionalHeader;
+    uint32_t text_rva = 0, text_size = 0;
+    for (unsigned i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
+        IMAGE_SECTION_HEADER s{};
+        if (!read_local(sections + i * sizeof(s), s)) return false;
+        if ((s.Characteristics & IMAGE_SCN_MEM_EXECUTE) && s.Misc.VirtualSize > text_size) {
+            text_rva = s.VirtualAddress;
+            text_size = s.Misc.VirtualSize;
+        }
+    }
+    if (!text_size || text_size > 0x4000000) return false;
+    std::vector<uint8_t> code(text_size);
+    for (size_t off = 0; off < text_size; off += 0x100000)
+        if (!read_bytes(image + text_rva + off, code.data() + off, std::min<size_t>(0x100000, text_size - off)))
+            return false;
+    const uint8_t* c = code.data();
+    const size_t n = code.size();
+
+    // The game's "is the selected quick slot usable" method:
+    //   movsx rbx, byte [rcx+SELECTED]; cmp ebx, 9; ja ..; mov rax,[rcx]; mov edx, TYPE; call [rax+GETTER]
+    bool found = false;
+    for (size_t i = 0; i + 24 < n && !found; ++i) {
+        if (c[i] != 0x48 || c[i + 1] != 0x0f || c[i + 2] != 0xbe || (c[i + 3] & 0xc0) != 0x80) continue;
+        if (c[i + 8] != 0x83 || c[i + 10] != 0x09 || c[i + 11] != 0x77) continue;
+        if (c[i + 13] != 0x48 || c[i + 14] != 0x8b || (c[i + 15] & 0xc0) != 0x00) continue;
+        if (c[i + 16] != 0xba || c[i + 21] != 0xff || c[i + 22] != 0x50) continue;
+        const uint32_t selected = u32_at(c + i + 4), type = u32_at(c + i + 17);
+        if (selected < 0x100 || selected > 0x100000 || type > 16 || c[i + 23] % 8 != 0 || c[i + 23] >= 0x80) continue;
+        out.selected_off = selected;
+        out.quick_type = type;
+        out.getter_slot_off = c[i + 23];
+        out.usable_fn = image + text_rva + i;
+        found = true;
+    }
+    if (!found) return false;
+
+    // Cross-check with the game's cycle code: inc byte [r+SELECTED]; movzx; cmp byte [r+SELECTED], COUNT
+    for (size_t i = 0; i + 20 < n; ++i) {
+        if (c[i] != 0xfe || (c[i + 1] & 0xf8) != 0x80 || u32_at(c + i + 2) != out.selected_off) continue;
+        const size_t j = i + 6;
+        if (c[j] != 0x0f || c[j + 1] != 0xb6 || (c[j + 2] & 0xc0) != 0x80 || u32_at(c + j + 3) != out.selected_off) continue;
+        const size_t k = j + 7;
+        if (c[k] != 0x80 || (c[k + 1] & 0xf8) != 0xb8 || u32_at(c + k + 2) != out.selected_off) continue;
+        out.slot_count = c[k + 6];
+        break;
+    }
+    if (out.slot_count != kSlots) return false;
+
+    // Candidate manager globals: the most used RIP-relative pointer loads in the code.
+    std::unordered_map<uint32_t, int> votes;
+    for (size_t i = 0; i + 7 < n; ++i) {
+        if ((c[i] != 0x48 && c[i] != 0x4c) || c[i + 1] != 0x8b || (c[i + 2] & 0xc7) != 0x05) continue;
+        const int64_t target = static_cast<int64_t>(text_rva) + static_cast<int64_t>(i) + 7 + static_cast<int32_t>(u32_at(c + i + 3));
+        if (target <= 0 || target >= static_cast<int64_t>(nt.OptionalHeader.SizeOfImage)) continue;
+        if (target >= text_rva && target < static_cast<int64_t>(text_rva) + text_size) continue;
+        ++votes[static_cast<uint32_t>(target)];
+    }
+    std::vector<std::pair<int, uint32_t>> ranked;
+    for (const auto& v : votes) if (v.second >= 100) ranked.emplace_back(v.second, v.first);
+    std::sort(ranked.begin(), ranked.end(), std::greater<>());
+    if (ranked.size() > 16) ranked.resize(16);
+    out.candidates.clear();
+    for (const auto& r : ranked) out.candidates.push_back(r.second);
+    out.code_ready = !out.candidates.empty();
+    return out.code_ready;
+}
+
+// Reads the slot getter's switch to learn where the quick-item table (10 pointers) lives.
+bool decode_quick_table(uintptr_t image, const uintptr_t* vtable, uintptr_t object, const Layout& layout, size_t& quick) {
+    uintptr_t getter = vtable[layout.getter_slot_off / 8];
+    uint8_t code[0x80]{};
+    if (!read_bytes(getter, code, 5)) return false;
+    if (code[0] == 0xe9) getter = getter + 5 + static_cast<int32_t>(u32_at(code + 1));  // follow a jump thunk
+    if (!read_bytes(getter, code, sizeof(code))) return false;
+    int cases = -1;
+    uint32_t table_rva = 0;
+    for (size_t i = 0; i + 8 < sizeof(code); ++i) {
+        if (cases < 0 && code[i] == 0x83 && code[i + 1] == 0xfa) cases = code[i + 2];
+        if (!table_rva && code[i] == 0x41 && code[i + 1] == 0x8b && code[i + 2] == 0x94 && code[i + 3] == 0x81)
+            table_rva = u32_at(code + i + 4);
+    }
+    if (cases < 0 || static_cast<int>(layout.quick_type) > cases || !table_rva) return false;
+    uint32_t entry = 0;
+    if (!read_local(image + table_rva + 4 * static_cast<size_t>(layout.quick_type), entry)) return false;
+    uint8_t lea[7]{};
+    if (!read_bytes(image + entry, lea, sizeof(lea)) || (lea[0] != 0x4c && lea[0] != 0x48) || lea[1] != 0x8d || lea[2] != 0x81)
+        return false;
+    const size_t offset = u32_at(lea + 3);
+    if (offset < 0x100 || offset > 0x100000) return false;
+    uint64_t slots[kSlots]{};
+    if (!read_bytes(object + offset, slots, sizeof(slots))) return false;
+    for (uint64_t s : slots)
+        if (s && (s < 0x10000 || s >= 0x800000000000ULL)) return false;
+    quick = offset;
+    return true;
+}
+
+// Step 2 (needs the player in the world): find which candidate global really is the
+// manager by checking the object it leads to is the quick-item class.
+bool try_lock(uintptr_t image, Layout& layout) {
+    for (uint32_t rva : layout.candidates) {
+        uintptr_t manager = 0, a = 0, b = 0, c = 0, d = 0, vt = 0;
+        if (!ptr(image, rva, manager) || !ptr(manager, 0xa8, a) || !ptr(a, 0x10, b) || !ptr(b, 0x10, c) ||
+            !ptr(c, 0x10, d) || !ptr(d, 0, vt)) continue;
+        uintptr_t vtable[48]{};
+        if (!read_bytes(vt, vtable, sizeof(vtable))) continue;
+        bool identity = false;
+        // The pattern starts after the method's prologue (push/sub, a few bytes), so a
+        // vtable entry just before it is the same function.
+        for (uintptr_t entry : vtable)
+            identity = identity || (entry <= layout.usable_fn && layout.usable_fn - entry <= 16);
+        size_t quick = 0;
+        if (!identity || !decode_quick_table(image, vtable, d, layout, quick)) continue;
+        layout.manager_rva = rva;
+        layout.quick_off = quick;
+        layout.locked = true;
+        return true;
+    }
+    return false;
 }
 
 struct Context {
@@ -117,28 +243,29 @@ struct Context {
     uintptr_t items_addr = 0;
 };
 
-// Narrow observations of the verified build. Everything must be consistent for one
-// stable player or the result is "unknown", which the logic treats as unsafe.
+// Narrow observations of the game. Everything must be consistent for one stable
+// player or the result is "unknown", which the logic treats as unsafe.
 Context observe(uintptr_t image) {
+    if (!g_layout.locked) return {};
     uintptr_t manager = 0, player = 0, root = 0, leaf = 0, a = 0, b = 0, c = 0, d = 0, verify = 0;
     int32_t hp = 0, max_hp = 0, game_state = 0;
     uint8_t loading = 1;
     int8_t selected = -1;
-    if (!ptr(image, 0x16148f0, manager) || !ptr(manager, 0xd0, player) ||
+    if (!ptr(image, g_layout.manager_rva, manager) || !ptr(manager, 0xd0, player) ||
         !read_local(player + 0x168, hp) || !read_local(player + 0x170, max_hp) ||
         hp <= 0 || hp > max_hp || max_hp > 1000000 ||
         !read_local(manager + 0x24ac, game_state) || !ptr(manager, 0x80, root) ||
         !ptr(root, 8, leaf) || !read_local(leaf + 0xbb4, loading) || loading > 1 ||
         !ptr(manager, 0xa8, a) || !ptr(a, 0x10, b) || !ptr(b, 0x10, c) || !ptr(c, 0x10, d) ||
-        !read_local(d + kSelectedItemOffset, selected) || selected < 0 || selected >= kSlots ||
-        !ptr(manager, 0xd0, verify) || verify != player || !ptr(image, 0x16148f0, verify) || verify != manager)
+        !read_local(d + g_layout.selected_off, selected) || selected < 0 || selected >= kSlots ||
+        !ptr(manager, 0xd0, verify) || verify != player || !ptr(image, g_layout.manager_rva, verify) || verify != manager)
         return {};
     Context result;
     result.generation = player;
     result.slot = static_cast<int>(selected);
     result.scene = game_state == 30 && loading == 0;
-    result.slot_addr = d + kSelectedItemOffset;
-    result.items_addr = a + kItemListOffset;
+    result.slot_addr = d + g_layout.selected_off;
+    result.items_addr = d + g_layout.quick_off;
     return result;
 }
 
@@ -154,13 +281,13 @@ public:
         if (kind != SlotKind::Item) return s;
         const Context ctx = observe(image_);
         if (!ctx.generation || !ctx.scene) return s;
-        std::array<int32_t, kSlots> ids{};
-        if (!read_local(ctx.items_addr, ids)) return s;
+        std::array<uint64_t, kSlots> slots{};
+        if (!read_local(ctx.items_addr, slots)) return s;
         s.player_generation = ctx.generation;
         s.playable = true;
         s.active = ctx.slot;
         s.size = kSlots;
-        for (int i = 0; i < kSlots; ++i) s.occupied[i] = ids[i] > 0;
+        for (int i = 0; i < kSlots; ++i) s.occupied[i] = slots[i] >= 0x10000;  // non-null pointer = filled slot
         return s;
     }
 
@@ -362,8 +489,8 @@ DWORD WINAPI worker(void*) {
     if (log_path.empty() || _wfopen_s(&g_log, log_path.c_str(), L"a") || !g_log) return 1;
     g_start = GetTickCount64();
     std::fprintf(g_log, "\nEstus Express; PID %lu\n", GetCurrentProcessId());
-    if (!approved_build()) {
-        std::fprintf(g_log, "Unsupported game build (needs Steam Scholar of the First Sin 1.03); disabled.\n");
+    if (!is_game_exe()) {
+        std::fprintf(g_log, "Not DarkSoulsII.exe; disabled.\n");
         std::fclose(g_log);
         g_log = nullptr;
         return 1;
@@ -387,6 +514,29 @@ DWORD WINAPI worker(void*) {
         if (!get_input) {
             if (HMODULE xinput = GetModuleHandleW(L"xinput1_3.dll"))
                 get_input = reinterpret_cast<GetState>(GetProcAddress(xinput, "XInputGetState"));
+        }
+        // Learn the game's layout from its own code (retried until the code is readable,
+        // since the game decrypts itself shortly after start), then lock onto the manager
+        // once the player is in the world. Until both succeed the mod does nothing.
+        {
+            static ULONGLONG next_discover = 0, next_lock = 0;
+            static bool search_logged = false;
+            const ULONGLONG tick = GetTickCount64();
+            if (!g_layout.code_ready && tick >= next_discover) {
+                next_discover = tick + 3000;
+                if (discover_code(image, g_layout))
+                    logf("found layout in game code: selected-slot offset 0x%zx, %zu slots, table type %u, %zu manager candidates",
+                         g_layout.selected_off, g_layout.slot_count, g_layout.quick_type, g_layout.candidates.size());
+                else if (!search_logged) {
+                    search_logged = true;
+                    logf("searching the game code for the quick-item layout (retrying; does nothing until found)");
+                }
+            }
+            if (g_layout.code_ready && !g_layout.locked && tick >= next_lock) {
+                next_lock = tick + 250;
+                if (try_lock(image, g_layout))
+                    logf("locked: manager rva 0x%x, quick-item table offset 0x%zx", g_layout.manager_rva, g_layout.quick_off);
+            }
         }
         if (g_hold_ms != hold_ms) {
             hold_ms = g_hold_ms;
